@@ -29,13 +29,14 @@ var CFG = {
   alertAckMin: { EMERGENCY: 15, 'SAME-DAY': 60, other: 240 },
   messageUnansweredH: 4,
   doctorTaskWaitH: 48,
+  abnormalH: { red: 4, amber: 24 },   // an auto-detected abnormal result with no recorded action after this long
   tellPatientH: 24,
   // minutes after "since" at which a flag moves up: level 1 = a doctor sees it, level 2 = the chief doctor sees it
   escalateH: { red: [4, 24], amber: [24, 72] }
 };
 
-var CLEARANCE_RE = /consent|bloods|ecg|anaesthetic|mrsa|pre-?auth|insurance|medical clearance|clearance/i;
-var CLEARANCE_KINDS = { review: 1, screen: 1, appt: 1, admin: 1 };
+var CLEARANCE_RE = /consent|bloods|ecg|anaesthetic|mrsa|pre-?auth|insurance|medical clearance|clearance|blood-?thinner|anticoag/i;
+var CLEARANCE_KINDS = { review: 1, screen: 1, appt: 1, admin: 1, med: 1 };   // med: the blood-thinner stop/restart plan before surgery
 var FOLLOW_KINDS = { appt: 1, physio: 1, call: 1, teachback: 1, brief: 1 };
 
 var CLOSE_REASONS = {
@@ -127,6 +128,19 @@ function scan(db, now) {
     }
   });
 
+  // an abnormal result that raised a task, where nobody has recorded what was done (the alert may already be acknowledged)
+  var dets = {}; (db.detections || []).forEach(function (d) { dets[d.id] = d; });
+  var unackedDet = {}; db.alerts.forEach(function (a) { if (a.detId && !a.ackAt) unackedDet[a.detId] = 1; });
+  db.tasks.forEach(function (t) {
+    var pt = byId[t.pid]; if (!pt || t.state !== 'open' || !t.auto) return;
+    var d = dets[t.detId] || {}, lvl = d.level === 'red' ? 'red' : 'amber', lim = CFG.abnormalH[lvl] * HOUR;
+    if (unackedDet[t.detId] || now - t.createdAt < lim) return;   // an unacknowledged alert is already its own flag
+    out.push(flag('handoff_incomplete', lvl, pt, 'abn-' + t.id, t.owner, t.createdAt,
+      'Abnormal result not actioned',
+      '"' + t.title.replace(/^Auto-detected: /, '') + '" was detected ' + when(t.createdAt, now) + '. No one has recorded what was done about it (target: ' + CFG.abnormalH[lvl] + ' h).',
+      'Review the patient, record the action and the result on the task.', { taskId: t.id }));
+  });
+
   // ---- longitudinal trends in the patient's own readings (post-op) ----
   var readings = db.readings || [];
   var TRENDS = [
@@ -172,7 +186,8 @@ function state(db) {
 // Escalation is timed from the moment the monitor first told someone (or from when the cause began, if later), so that a
 // backlog found on the first run does not alert the chief doctor about everything at once.
 function levelFor(f, now, s) {
-  var lim = CFG.escalateH[f.level] || CFG.escalateH.amber, age = (now - Math.max(f.since, s && s.firstSeen ? s.firstSeen : f.since)) / HOUR;
+  // After "I have seen this" the clock restarts, so a flag that is seen but then left alone still moves up a level.
+  var lim = CFG.escalateH[f.level] || CFG.escalateH.amber, age = (now - Math.max(f.since, s && s.firstSeen ? s.firstSeen : f.since, s && s.ackAt ? s.ackAt : 0)) / HOUR;
   return age >= lim[1] ? 2 : age >= lim[0] ? 1 : 0;
 }
 var LEVEL_TO = ['Owner', 'Doctor on duty', 'Chief doctor'];
@@ -193,14 +208,13 @@ function sync(db, now, opts) {
     }
     s.level = f.level; s.since = f.since;
     var lv = levelFor(f, now, s);
-    f.escalation = lv;
-    if (s.notified.indexOf(lv) < 0 && !s.ackAt) {
-      for (var i = 0; i <= lv; i++) if (s.notified.indexOf(i) < 0) {
-        s.notified.push(i);
-        st.notifications.push({ id: uid(), at: now, flagId: f.id, pid: f.pid, level: i, to: i === 0 ? f.owner : i === 1 ? 'doctor' : 'chief', toLabel: i === 0 ? (opts.owners && opts.owners[f.owner]) || f.owner : LEVEL_TO[i],
-          text: (i ? 'ESCALATED to ' + LEVEL_TO[i] + ': ' : '') + f.title + ' (' + f.name + ', ' + f.rn + ')', read: false });
-        s.history.push({ at: now, by: 'system', what: i === 0 ? 'notified ' + ((opts.owners && opts.owners[f.owner]) || f.owner) : 'escalated to ' + LEVEL_TO[i] });
-      }
+    var top = s.notified.length ? Math.max.apply(null, s.notified) : -1;
+    // announce each level once, in order; after "I have seen this" the clock restarts, so only a new, higher level is sent
+    for (var i = top + 1; i <= lv; i++) {
+      s.notified.push(i);
+      st.notifications.push({ id: uid(), at: now, flagId: f.id, pid: f.pid, level: i, to: i === 0 ? f.owner : i === 1 ? 'doctor' : 'chief', toLabel: i === 0 ? (opts.owners && opts.owners[f.owner]) || f.owner : LEVEL_TO[i],
+        text: (i ? 'ESCALATED to ' + LEVEL_TO[i] + ': ' : '') + f.title + ' (' + f.name + ', ' + f.rn + ')', read: false });
+      s.history.push({ at: now, by: 'system', what: i === 0 ? 'notified ' + ((opts.owners && opts.owners[f.owner]) || f.owner) : 'escalated to ' + LEVEL_TO[i] });
     }
   });
   // anything we were tracking that no longer shows up has cleared by itself
@@ -209,10 +223,11 @@ function sync(db, now, opts) {
     if (!seen[id] && !s.closedAt) { s.closedAt = now; s.closedBy = 'system'; s.closedReason = 'resolved'; s.closedNote = 'The cause is no longer present in the record.'; s.history.push({ at: now, by: 'system', what: 'closed: cause cleared' }); }
   });
   if (st.notifications.length > 500) st.notifications.splice(0, st.notifications.length - 500);
+  Object.keys(st.flags).forEach(function (id) { var s = st.flags[id]; if (s.closedAt && now - s.closedAt > 30 * DAY) delete st.flags[id]; });   // keep the file small; the audit log keeps the record
   return found.filter(function (f) { var s = st.flags[f.id]; return s && !s.closedAt; }).map(function (f) { return merge(f, st.flags[f.id], now); });
 }
 function merge(f, s, now) {
-  var lv = levelFor(f, now, s);
+  var lv = Math.max(levelFor(f, now, s), s.notified.length ? Math.max.apply(null, s.notified) : 0);   // never shown lower than already announced
   return Object.assign({}, f, { escalation: lv, escalationLabel: LEVEL_TO[lv],
     firstSeen: s.firstSeen, ackBy: s.ackBy || null, ackAt: s.ackAt || null, history: s.history });
 }

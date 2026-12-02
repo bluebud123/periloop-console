@@ -505,6 +505,16 @@ Built on branch `periloop-v9-review-feedback` (not on the submitted demo, `main`
 - **"My work" home** replaces Today: the person's own flags first (nurse: nurse-owned; doctor: doctor-owned, every red flag, and anything escalated), alerts to acknowledge at the top, escalations sent to them, a "recently closed" log, setup notes folded away. The menu is cut to Live view, My work, Patients, Inbox and "More" (Calendar, Alerts, Learning, Rules, Settings).
 - **Encryption**: with `PERILOOP_KEY` set, the data file is AES-256-GCM encrypted at rest (scrypt-derived key, fresh IV per save, tamper detection, owner-only file permissions); a plain file is upgraded on the next save; a missing or wrong key stops the server instead of starting empty. With `PERILOOP_TLS_CERT` and `PERILOOP_TLS_KEY` the server speaks HTTPS (TLS 1.2 or later) itself; the session cookie is Secure over HTTPS. Without a key the file is plain, as before, and "My work" says so.
 
-Measured: `node app/monitor.test.js` 61/61 (unit cases, the 30 seeded demo patients, the HTTP routes), `node app/store.test.js` 12/12, `node app/security.test.js` 6/6 (real server, throwaway certificate); the three standing suites still pass (`app/test.js` 117/117, holdout, every `src/mod` test). Screens checked in a headless browser at 1280 px and 390 px as nurse and doctor.
+Measured: `node app/monitor.test.js` 71/71 (unit cases, the 30 seeded demo patients, the HTTP routes), `node app/store.test.js` 12/12, `node app/security.test.js` 6/6 (real server, throwaway certificate); the three standing suites still pass (`app/test.js` 117/117, holdout, every `src/mod` test). Screens checked in a headless browser at 1280 px and 390 px as nurse and doctor.
 
 Not done or not measured: no clinician has set the monitor thresholds; nothing has run with real patients or the real model; notifications do not leave the app; key management (where the passphrase lives, rotation, backups) is the host's job and is not built; field-level encryption and per-patient access control are not built; the hosted demo has not been updated.
+
+## v9.1 (2 Dec 2026): second review of v9, five faults fixed
+
+A second, critical read of v9 (same day) found five faults in it:
+1. **Closing a flag as "done" left its checklist task open.** Now "done" on a flag that comes from a task closes the task too, with the note as its evidence, and the doctor-only rule still applies (a nurse cannot close a surgeon's step this way).
+2. **"I have seen this" silenced escalation for ever.** Now the escalation clock restarts at acknowledgement: a red flag seen and then left for 4 h still goes to the doctor.
+3. **Auto-detected abnormal results were never followed once the alert was acknowledged.** New flag "Abnormal result not actioned" (red result after 4 h, amber after 24 h, while no action is recorded). It is not raised while its alert is still unacknowledged, so there is no double flag.
+4. **The blood-thinner plan before surgery was not counted as a clearance step.** Now it is.
+5. **On a fresh demo the doctor's list was empty and no escalation could be seen.** For the fictional demo only, the monitor is replayed from 30 hours earlier when the demo patients are loaded, so escalation shows; this is written in the audit log. Real patients never go through it.
+Also: closed flag records older than 30 days are dropped from the data file (the audit log keeps the record).

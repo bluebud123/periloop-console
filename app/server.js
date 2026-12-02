@@ -185,7 +185,12 @@ function seedDemo(user) {
     store.db.tasks.forEach(function (t) { if (t.pid === pt.id && !t.auto && t.dueAt < now - keepDays * DAY) { t.state = 'done'; t.evidence = 'Demo data: completed'; t.doneBy = 'Demo'; t.doneAt = now - 3 * DAY; } });
     added++;
   });
-  if (added) { audit(user || 'system', 'loaded ' + added + ' fictional demo patients'); store.save(); }
+  if (added) {
+    // v9: fictional demo only. Replay the status monitor as if it had been running for the last 30 hours, so escalation,
+    // notifications and the doctor's list show something on a fresh demo. Real patients never go through this.
+    MON.sync(store.db, now - 30 * 3600 * 1000, { uid: uid, owners: OWNERS }); MON.sync(store.db, now, { uid: uid, owners: OWNERS });
+    audit(user || 'system', 'loaded ' + added + ' fictional demo patients (status monitor history replayed from 30 h ago, demo only)'); store.save();
+  }
   return added;
 }
 
@@ -780,7 +785,20 @@ async function route(req, res) {
   }
   var mm = p.match(/^\/api\/monitor\/([^/]+)\/(ack|close)$/);
   if (m === 'POST' && mm) {
-    var fid = decodeURIComponent(mm[1]), r6 = mm[2] === 'ack' ? MON.ack(store.db, fid, user.name) : MON.close(store.db, fid, user.name, body.reason, body.note);
+    var fid = decodeURIComponent(mm[1]);
+    if (mm[2] === 'close' && body.reason === 'done') {
+      // "done" on a flag that comes from a checklist task closes that task too, with the note as its evidence (same rules as the task page)
+      var lf = monSync().find(function (x) { return x.id === fid; }), lt = lf && lf.taskId && store.db.tasks.find(function (x) { return x.id === lf.taskId && x.state === 'open'; });
+      if (lt) {
+        var ev2 = String(body.note || '').trim();
+        if (ev2.length < 3) return send(res, 400, { error: 'evidence_required', message: 'Write what was done or the result. The checklist task is closed with this as its evidence.' });
+        if (DOCTOR_OWNERS[lt.owner] && user.role !== 'doctor') return send(res, 403, { error: 'doctor_only', message: 'Only a doctor can close this clinical step.' });
+        lt.state = 'done'; lt.evidence = ev2.slice(0, 500); lt.doneBy = user.name; lt.doneAt = Date.now();
+        if (lt.detId) store.db.detections.forEach(function (d) { if (d.id === lt.detId && d.state === 'open') { d.state = 'actioned'; d.actionedBy = user.name; d.actionedAt = Date.now(); } });
+        audit(user.username, 'closed task "' + lt.title + '" from a status flag');
+      }
+    }
+    var r6 = mm[2] === 'ack' ? MON.ack(store.db, fid, user.name) : MON.close(store.db, fid, user.name, body.reason, body.note);
     if (r6.error) return send(res, r6.error === 'not_found' ? 404 : 400, r6);
     audit(user.username, 'status flag ' + mm[2] + ': ' + fid + (mm[2] === 'close' ? ' (' + body.reason + ')' : '')); store.save(); return send(res, 200, { ok: true });
   }

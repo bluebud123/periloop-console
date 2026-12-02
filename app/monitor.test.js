@@ -33,7 +33,15 @@ ok(types(M.scan(db, NOW)).join() === 'clearance_delay', 'an overdue step is flag
 db = mkdb(5, [{ title: 'Consent and surgical plan confirmed', owner: 'surgeon', kind: 'review', due: -14 }]);
 ok(M.scan(db, NOW)[0].level === 'amber', '5 days before surgery is amber, not red');
 db = mkdb(2, [{ title: 'Auto-detected: Hb low', owner: 'surgeon', kind: 'auto', auto: true, due: -14 }]);
-ok(M.scan(db, NOW).length === 0, 'auto-detected tasks are not double counted');
+f = M.scan(db, NOW);
+ok(f.length === 1 && f[0].title === 'Abnormal result not actioned', 'an old auto-detected task is one "not actioned" flag, not a clearance flag');
+db = mkdb(10, [{ title: 'Auto-detected: High fever after surgery', owner: 'surgeon', kind: 'auto', auto: true, due: 0, detId: 'd1', createdAt: NOW - 5 * H }], { detections: [{ id: 'd1', level: 'red' }], alerts: [{ id: 'a9', pid: 'p1', cls: 'SAME-DAY', detId: 'd1', at: NOW - 5 * H, ackAt: NOW - 4 * H }] });
+f = M.scan(db, NOW);
+ok(f.length === 1 && f[0].level === 'red' && /not actioned/.test(f[0].title), 'red abnormal result acknowledged but not actioned for 5 h is flagged red');
+db.alerts[0].ackAt = null;
+ok(M.scan(db, NOW).every(function (x) { return !/not actioned/.test(x.title); }), 'while its alert is unacknowledged, the alert flag stands alone (no double flag)');
+db = mkdb(5, [{ title: 'Blood-thinner stop/restart plan told to patient', owner: 'preop_nurse', kind: 'med', due: -8 }]);
+ok(types(M.scan(db, NOW)).join() === 'clearance_delay', 'the blood-thinner plan counts as a pre-op clearance step');
 
 // 3. missed follow-up after surgery
 db = mkdb(-5, [{ title: 'Follow-up visit booked and attended', owner: 'clinic_coordinator', kind: 'appt', due: -2 }]);
@@ -103,6 +111,15 @@ ok(M.sync(db, NOW + 33 * H, { uid: uid }).length === 0, 'a closed flag stays clo
 ok(M.state(db).flags[id].history.some(function (h) { return /closed/.test(h.what) && /Dr Demo/.test(h.by); }), 'the closure is in the flag history with who and why');
 ok(M.closedRecent(db, 5).length === 1 && M.closedRecent(db, 5)[0].closedBy === 'Dr Demo', 'closed flags can be listed');
 
+// 7b. "I have seen this" does not silence a flag for ever
+db = mkdb(2, [{ title: 'ECG and anaesthetic review', owner: 'preop_nurse', kind: 'appt', due: -10 }]);
+M.sync(db, NOW, { uid: uid, owners: OW }); var fid7 = M.scan(db, NOW)[0].id;
+M.ack(db, fid7, 'Nurse A', NOW + H);
+var nb = M.state(db).notifications.length;
+M.sync(db, NOW + 3 * H, { uid: uid }); ok(M.state(db).notifications.length === nb, 'no escalation soon after it was seen');
+var lv7 = M.sync(db, NOW + 6 * H, { uid: uid });
+ok(M.state(db).notifications.length === nb + 1 && M.state(db).notifications[nb].to === 'doctor' && lv7[0].escalation === 1, 'seen but left alone for 4+ h (red): escalates to the doctor');
+
 // 8. a flag clears by itself when the step is done, and comes back if it recurs
 db = mkdb(2, [{ title: 'ECG and anaesthetic review', owner: 'preop_nurse', kind: 'appt', due: -10 }]);
 M.sync(db, NOW, { uid: uid });
@@ -167,6 +184,24 @@ srv.listen(0, async function () {
   ok(after.json.flags.every(function (f) { return f.id !== fid; }) && after.json.closed.some(function (c) { return c.id === fid && c.closedBy === 'Nurse Demo' && /done|step/i.test(c.reason); }), 'closed flag leaves the list and appears in the closure log with who and why');
   ok(S.store.db.audit.some(function (x) { return /status flag close/.test(x.what); }), 'closure is in the audit log');
   var unk = await call(port, 'POST', '/api/monitor/nope/ack', {}, nc); ok(unk.status === 404, 'unknown flag is 404');
+  var withTask = after.json.flags.find(function (f) { return f.taskId && f.owner !== 'surgeon' && f.owner !== 'clinician'; });
+  if (withTask) {
+    var e0 = await call(port, 'POST', '/api/monitor/' + encodeURIComponent(withTask.id) + '/close', { reason: 'done', note: '' }, nc);
+    ok(e0.status === 400 && e0.json.error === 'evidence_required', '"done" on a checklist step needs a note as evidence');
+    var e1 = await call(port, 'POST', '/api/monitor/' + encodeURIComponent(withTask.id) + '/close', { reason: 'done', note: 'physio seen today, plan restarted' }, nc);
+    var tk = S.store.db.tasks.find(function (t) { return t.id === withTask.taskId; });
+    ok(e1.status === 200 && tk.state === 'done' && /physio seen/.test(tk.evidence) && tk.doneBy === 'Nurse Demo', 'closing the flag as done also closes the checklist step, with the note as evidence');
+  } else ok(false, 'demo has a nurse flag with a task');
+  // a doctor-only step cannot be closed as done by a nurse through the flag either
+  var fut = S.store.db.patients.filter(function (x) { return x.active && new Date(x.otDate + 'T08:00:00').getTime() > Date.now() + 36 * 3600 * 1000; })[0];
+  var ot9 = new Date(fut.otDate + 'T08:00:00').getTime();
+  S.store.db.tasks.push({ id: 'testdoc1', pid: fut.id, title: 'Consent and surgical plan confirmed', owner: 'surgeon', kind: 'review', due: -14, dueAt: Math.min(ot9 - 14 * D, Date.now() - 2 * D), state: 'open', createdAt: Date.now() - 20 * D });
+  var dl = await call(port, 'GET', '/api/monitor', null, nc), dfl = dl.json.flags.find(function (f) { return f.taskId === 'testdoc1'; });
+  ok(!!dfl && dfl.owner === 'surgeon', 'test doctor step is flagged');
+  var dn = await call(port, 'POST', '/api/monitor/' + encodeURIComponent(dfl.id) + '/close', { reason: 'done', note: 'consent signed' }, nc);
+  ok(dn.status === 403 && S.store.db.tasks.find(function (t) { return t.id === 'testdoc1'; }).state === 'open', 'a nurse cannot close a doctor-only step as done through its flag');
+  var dd = await call(port, 'POST', '/api/monitor/' + encodeURIComponent(dfl.id) + '/close', { reason: 'done', note: 'consent signed' }, dc);
+  ok(dd.status === 200 && S.store.db.tasks.find(function (t) { return t.id === 'testdoc1'; }).state === 'done', 'the doctor can');
   srv.close();
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log('\nmonitor: ' + pass + ' PASS, ' + fail + ' FAIL');
