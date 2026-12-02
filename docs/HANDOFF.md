@@ -122,3 +122,8 @@ Still open for Dr Tan (none of it blocks the submission):
 - In his video recording a speech-to-text check heard "40 to 20" and "276" where the script says "14 to 20" and "376". It may be the transcriber's error. Unverified.
 
 Not in this repository: the video files and the scripts that built them (they were made in a temporary workspace). A three.js "floating screens" version of the video was storyboarded and then dropped by Dr Tan's decision.
+
+
+## Update, 2 Dec 2026: v9 on its own branch
+
+The review team's feedback (seen after the 20 Nov deadline) is answered on branch `periloop-v9-review-feedback`: status monitor, escalation, documented closure, a role-focused "My work" home, encryption at rest and optional HTTPS. See decision log v9. The submitted demo, `main` and `demo` are untouched. Before anything moves to the demo, Dr Tan decides, and all six test commands must pass: the three standing ones plus `node app/monitor.test.js`, `node app/store.test.js`, `node app/security.test.js`.

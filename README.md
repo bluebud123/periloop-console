@@ -22,6 +22,9 @@ To turn on the AI second check, set `PROVIDER_BASE_URL`, `PROVIDER_KEY` and `PRO
 
 ```
 node app/test.js                 # 117 end-to-end checks
+node app/monitor.test.js         # v9 status monitor: 61 checks
+node app/store.test.js           # v9 encryption at rest: 12 checks
+node app/security.test.js        # v9 encrypted server over HTTPS: 6 checks (needs openssl)
 node app/eval/holdout.test.js    # held-out message, reading and guard sets (regression tests, not evidence)
 node app/eval/v4.test.js         # emergency line, AI severity, patient profile memory (stand-in model)
 node app/eval/v5.test.js         # learning: signals, doctor-approved lessons, topic index (stand-in model)

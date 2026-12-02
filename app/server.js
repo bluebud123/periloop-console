@@ -15,6 +15,7 @@ var LEARN = require('./learning.js');
 var DOSE = require('./doses.js');   // v6: dose check for doctors (AI-drafted table, awaiting sign-off)   // v5: signals from staff corrections, doctor-approved lessons, topic index   // v4: patient-reported facts, proposed by the AI, confirmed by staff
 var proxy = require('./lib/server/chat.js');
 var P = require('./periop.js');
+var MON = require('./monitor.js');   // v9: proactive status monitor (explainable flags, owners, escalation, documented closure)
 var AI = require('./ai.js');
 var TR = require('./triage.js');      // v2: engine + added wording + two narrow reductions (measured, see app/eval)
 var PH = require('./phrases.js');     // v3: wording when the clinic phone or hours are not set (never show a placeholder to a patient)
@@ -584,7 +585,7 @@ async function route(req, res) {
     if (!ok) return send(res, 401, { error: 'wrong_login' });
     var sid = crypto.randomBytes(24).toString('hex'); sessions.set(sid, { username: u.username, exp: Date.now() + 12 * 3600 * 1000 });
     audit(u.username, 'login');
-    return send(res, 200, { ok: true }, { 'set-cookie': 'sid=' + sid + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200' + (req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '') });
+    return send(res, 200, { ok: true }, { 'set-cookie': 'sid=' + sid + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200' + (req.headers['x-forwarded-proto'] === 'https' || (req.socket && req.socket.encrypted) ? '; Secure' : '') });
   }
   if (m === 'GET' && p === '/api/demo') return send(res, 200, { demo: !!store.db.settings.demoBanner });
 
@@ -595,8 +596,10 @@ async function route(req, res) {
   if (m === 'GET' && p === '/api/me') return send(res, 200, { username: user.username, name: user.name, role: user.role, chief: needChief(user), demoHost: DEMO_HOST, demoResetMin: RESET_MIN, aiBudget: AI.budget(), owners: OWNERS, langs: LANGS, procedures: Object.keys(store.db.rules.pathway.procedures).map(function (k) { return { key: k, label: store.db.rules.pathway.procedures[k].label }; }), ai: aiConfigured(), settings: store.db.settings });
 
   if (m === 'GET' && p === '/api/summary') {
+    var mf = monSync();
     var open = store.db.tasks.filter(function (t) { return t.state === 'open' && store.db.patients.find(function (x) { return x.id === t.pid && x.active; }); });
     return send(res, 200, {
+      flagsOpen: mf.length, flagsRed: mf.filter(function (f) { return f.level === 'red'; }).length,
       overCapacity: calendarData('', '').over.length, lessonsToReview: (store.db.lessons || []).filter(function (l) { return l.status === 'proposed'; }).length,
       patients: store.db.patients.filter(function (x) { return x.active; }).length,
       overdue: open.filter(function (t) { return t.dueAt < Date.now(); }).length,
@@ -604,7 +607,7 @@ async function route(req, res) {
       openAlerts: store.db.alerts.filter(function (a) { return !a.ackAt; }).length,
       needsReply: store.db.messages.filter(function (x) { return x.needsStaff && !x.handled; }).length,
       setup: PH.unset(store.db.settings.clinicPhone) || PH.unset(store.db.settings.sessionsText), demoContact: /demo/i.test(String(store.db.settings.clinicPhone) + String(store.db.settings.sessionsText)),
-      ai: aiConfigured()
+      ai: aiConfigured(), encrypted: store.encrypted, https: !!(req.socket && req.socket.encrypted) || req.headers['x-forwarded-proto'] === 'https'
     });
   }
 
@@ -765,6 +768,23 @@ async function route(req, res) {
     items.sort(function (a, b) { return urgentRank[b.cls] - urgentRank[a.cls] || a.at - b.at; });
     return send(res, 200, items);
   }
+  /* ---------- v9: status monitor ---------- */
+  if (m === 'GET' && p === '/api/monitor') {
+    var flags = monSync(), doc = user.role === 'doctor', chief = needChief(user);
+    var mineOwners = doc ? { surgeon: 1, clinician: 1 } : { preop_nurse: 1, ward_nurse: 1, physio: 1, admin: 1, clinic_coordinator: 1 };
+    flags.forEach(function (f) { f.mine = !!mineOwners[f.owner] || (doc && (f.escalation >= 1 || f.level === 'red')) || (chief && f.escalation >= 2); f.ownerLabel = OWNERS[f.owner] || f.owner; });
+    var rank = { red: 0, amber: 1 };
+    flags.sort(function (a, b) { return (b.escalation - a.escalation) || (rank[a.level] - rank[b.level]) || (a.since - b.since); });
+    var nts = MON.state(store.db).notifications.filter(function (n) { return n.to === 'doctor' ? doc : n.to === 'chief' ? chief : !!mineOwners[n.to]; }).slice(-30).reverse();
+    return send(res, 200, { flags: flags, notifications: nts, unread: nts.filter(function (n) { return !n.read; }).length, closed: MON.closedRecent(store.db, 15).map(function (c) { var pt5 = store.db.patients.find(function (x) { return c.id.split(':')[1] === x.id; }) || {}; return { id: c.id, name: pt5.name, rn: pt5.rn, closedAt: c.closedAt, closedBy: c.closedBy, reason: MON.CLOSE_REASONS[c.closedReason] || c.closedReason, note: c.closedNote }; }), reasons: MON.CLOSE_REASONS });
+  }
+  var mm = p.match(/^\/api\/monitor\/([^/]+)\/(ack|close)$/);
+  if (m === 'POST' && mm) {
+    var fid = decodeURIComponent(mm[1]), r6 = mm[2] === 'ack' ? MON.ack(store.db, fid, user.name) : MON.close(store.db, fid, user.name, body.reason, body.note);
+    if (r6.error) return send(res, r6.error === 'not_found' ? 404 : 400, r6);
+    audit(user.username, 'status flag ' + mm[2] + ': ' + fid + (mm[2] === 'close' ? ' (' + body.reason + ')' : '')); store.save(); return send(res, 200, { ok: true });
+  }
+  if (m === 'POST' && p === '/api/monitor/notifications/read') { MON.state(store.db).notifications.forEach(function (n) { n.read = true; }); store.save(); return send(res, 200, { ok: true }); }
   if (m === 'GET' && p === '/api/alerts') return send(res, 200, store.db.alerts.slice().reverse().slice(0, 100).map(function (a) { var pt4 = store.db.patients.find(function (x) { return x.id === a.pid; }) || {}; return Object.assign({}, a, { name: pt4.name, rn: pt4.rn }); }));
   // ---- v5: learning (signals, lessons, report). Doctors decide; nurses can read. ----
   var af = p.match(/^\/api\/alerts\/([a-f0-9]+)\/feedback$/);
@@ -904,18 +924,27 @@ async function route(req, res) {
   return send(res, 404, { error: 'not_found' });
 }
 
+
+function monSync() { var before = JSON.stringify(MON.state(store.db)); var fl = MON.sync(store.db, Date.now(), { uid: uid, owners: OWNERS }); if (JSON.stringify(MON.state(store.db)) !== before) store.save(); return fl; }
+
 function createServer() {
   init(); applyEnv(); store.save();
-  return http.createServer(function (req, res) { route(req, res).catch(function (e) { console.log('error', e && e.message); try { send(res, 500, { error: 'server_error' }); } catch (x) { /* ignore */ } }); });
+  var handler = function (req, res) { route(req, res).catch(function (e) { console.log('error', e && e.message); try { send(res, 500, { error: 'server_error' }); } catch (x) { /* ignore */ } }); };
+  // v9: encryption in transit. With PERILOOP_TLS_CERT and PERILOOP_TLS_KEY (PEM file paths) the server speaks HTTPS itself;
+  // otherwise put it behind a host or proxy that terminates HTTPS (see docs/DEPLOY.md).
+  if (process.env.PERILOOP_TLS_CERT && process.env.PERILOOP_TLS_KEY) return require('https').createServer({ cert: fs.readFileSync(process.env.PERILOOP_TLS_CERT), key: fs.readFileSync(process.env.PERILOOP_TLS_KEY), minVersion: 'TLSv1.2' }, handler);
+  return http.createServer(handler);
 }
 module.exports = { createServer: createServer, init: init, store: store, drain: drain, secondCheck: secondCheck, idleTick: idleTick, fullReset: fullReset };   // secondCheck is exported for app/eval/run_model_eval.js --ai-alone
 if (require.main === module) {
   setInterval(idleTick, 60000).unref();
+  setInterval(function () { try { monSync(); } catch (e) { console.log('monitor error', e && e.message); } }, 60000).unref();
   createServer().listen(PORT, function () {
-    console.log('PeriLoop Console: http://localhost:' + PORT + '   (staff)');
+    console.log('PeriLoop Console: ' + (process.env.PERILOOP_TLS_CERT ? 'https' : 'http') + '://localhost:' + PORT + '   (staff)');
     console.log('AI: ' + (aiConfigured() ? 'on (' + process.env.PROVIDER_BASE_URL + ')' : 'off, rules only. Set PROVIDER_BASE_URL, PROVIDER_KEY, PROVIDER_MODEL to turn it on.'));
     console.log(process.env.PERILOOP_DOCTOR_PW ? 'Logins: doctor and nurse, with the passwords set on the host.' : 'Demo logins: doctor / doctor-demo-1   nurse / nurse-demo-1   (synthetic data only; change them in Settings)');
     if (DEMO_HOST) console.log('Public demo mode: full reset allowed' + (RESET_MIN ? ', automatic reset after ' + RESET_MIN + ' min without activity' : '') + '. AI calls today: ' + (AI.budget().max ? 'at most ' + AI.budget().max : 'no ceiling set (set AI_DAILY_MAX)') + '.');
-    console.log('Data file: ' + store.file);
+    console.log('Data file: ' + store.file + (store.encrypted ? ' (encrypted, AES-256-GCM)' : ' (NOT encrypted: set PERILOOP_KEY to encrypt it)'));
+    console.log(process.env.PERILOOP_TLS_CERT ? 'HTTPS: on' : 'HTTPS: off here (use a host or proxy that provides HTTPS before real use).');
   });
 }

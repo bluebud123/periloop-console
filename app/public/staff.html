@@ -36,7 +36,7 @@ label{display:block;font-size:13px;color:var(--mut);margin:0 0 10px}label input,
 .over{color:var(--red);font-weight:600}.mut{color:var(--mut)}
 .login{max-width:360px;margin:12vh auto;padding:0 16px}
 code{background:var(--bg);padding:1px 6px;border-radius:5px;font-size:13px}
-@media(max-width:760px){.app{grid-template-columns:1fr}nav{position:static;height:auto;display:flex;flex-wrap:wrap;gap:4px}nav h1{width:100%}nav .who{position:static;width:100%}main{padding:14px}}
+@media(max-width:760px){.app{grid-template-columns:1fr}nav{position:static;height:auto;display:flex;flex-wrap:wrap;gap:4px}#nv{display:flex;flex-wrap:wrap;gap:4px;width:100%}nav button{width:auto;padding:7px 10px}nav h1{margin-bottom:4px}nav h1{width:100%}nav .who{position:static;width:100%}main{padding:14px}}
 .cal{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-bottom:6px}.cal-h{font-size:12px;color:var(--mut);text-align:center;font-weight:600}.cal-d{min-height:86px;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:5px;cursor:pointer;overflow:hidden}.cal-d.out{opacity:.45}.cal-d.today{outline:2px solid var(--acc)}.cal-d.sel{background:var(--bg)}.cal-d.over{border-color:var(--red);background:var(--redbg)}.cal-n{font-size:12px;font-weight:700;display:flex;justify-content:space-between}.cal-i{font-size:11px;margin-top:3px;border-radius:5px;padding:1px 4px}.cal-i.op{background:var(--blubg,#e8efff);color:var(--blu,#1d4ed8)}.cal-i.bl{background:var(--redbg);color:var(--red)}.cal-i.fu{background:var(--grnbg);color:var(--grn)}.click{cursor:pointer}
 </style></head><body>
 <div id="root"></div>
@@ -64,9 +64,12 @@ function shell(){
  nav();
 }
 function nav(){
- var items=[['live','Live view'],['today','Today'],['patients','Patients'],['calendar','Calendar',counts.overCapacity],['inbox','Inbox',counts.needsReply],['alerts','Alerts',counts.openAlerts],['learning','Learning',counts.lessonsToReview],['rules','Rules'],['settings','Settings']];
+ var sec=['calendar','alerts','learning','rules','settings'];if(sec.indexOf(view)>=0)moreOpen=true;
+ var urgent=(counts.flagsRed||0)+(counts.openAlerts||0);
+ var items=[['live','Live view'],['today','My work',urgent],['patients','Patients'],['inbox','Inbox',counts.needsReply],['more',moreOpen?'More ▴':'More ▾']];
+ if(moreOpen)items=items.concat([['calendar','Calendar',counts.overCapacity],['alerts','Alerts',counts.openAlerts],['learning','Learning',counts.lessonsToReview],['rules','Rules'],['settings','Settings']]);
  $('#nv').innerHTML=items.map(function(i){return '<button data-v="'+i[0]+'" class="'+(view===i[0]?'on':'')+'">'+i[1]+(i[2]?'<span class="badge">'+i[2]+'</span>':'')+'</button>'}).join('');
- document.querySelectorAll('#nv button').forEach(function(b){b.onclick=function(){if(b.dataset.v==='live'){window.open('/live','periloop-live');return}show(b.dataset.v)}});
+ document.querySelectorAll('#nv button').forEach(function(b){b.onclick=function(){if(b.dataset.v==='live'){window.open('/live','periloop-live');return}if(b.dataset.v==='more'){moreOpen=!moreOpen;nav();return}show(b.dataset.v)}});
 }
 function refreshCounts(){return api('/api/summary').then(function(s){counts=s;nav();return s})}
 function show(v,arg){view=v;cur=arg||null;clearInterval(poll);nav();({today:vToday,patients:vPatients,calendar:vCalendar,inbox:vInbox,alerts:vAlerts,learning:vLearning,rules:vRules,settings:vSettings,patient:vPatient})[v]();
@@ -74,14 +77,38 @@ function show(v,arg){view=v;cur=arg||null;clearInterval(poll);nav();({today:vTod
 }
 function main(h){$('#main').innerHTML=h}
 
+var mineOnly=true,moreOpen=false;
+function ageTxt(ms){var h=(Date.now()-ms)/3600000;return h<1?Math.max(1,Math.round(h*60))+' min':h<48?Math.round(h)+' h':Math.round(h/24)+' days'}
+function flagCard(f,isNew){
+ var col=f.level==='red'?'var(--red)':'var(--amb)',esc1=f.escalation>=1?'<span class="chip red">Escalated to '+esc(f.escalationLabel)+'</span> ':'';
+ return '<div class="card flag" data-f="'+esc(f.id)+'" style="border-left:5px solid '+col+';padding:12px 14px">'
+  +'<div class="row" style="align-items:center;gap:8px"><div style="flex:1;min-width:200px"><b>'+esc(f.title)+'</b><br><a href="#" data-open="'+esc(f.pid)+'">'+esc(f.name)+' · '+esc(f.rn)+'</a> <span class="mut">· owner: '+esc(f.ownerLabel)+' · open '+ageTxt(f.since)+'</span></div>'
+  +'<div class="fix">'+(isNew?'<span class="chip amb">New</span> ':'')+esc1+(f.ackBy?'<span class="chip grn">Seen by '+esc(f.ackBy)+'</span>':'')+'</div></div>'
+  +'<p style="margin:8px 0 4px"><span class="mut">Why:</span> '+esc(f.why)+'</p><p style="margin:0 0 8px"><span class="mut">Next:</span> '+esc(f.next)+'</p>'
+  +'<div class="row" style="gap:8px"><div class="fix"><button class="btn sm" data-fack="'+esc(f.id)+'"'+(f.ackBy?' disabled':'')+'>I have seen this</button> <button class="btn sm ghost" data-fclose="'+esc(f.id)+'">Close with a reason…</button></div></div><div class="fcl"></div></div>';
+}
+function wireFlags(reasons){
+ document.querySelectorAll('[data-fack]').forEach(function(b){b.onclick=function(){api('/api/monitor/'+encodeURIComponent(b.dataset.fack)+'/ack',{}).then(function(){show('today')})}});
+ document.querySelectorAll('[data-fclose]').forEach(function(b){b.onclick=function(){
+  var box=b.closest('.flag').querySelector('.fcl');if(box.innerHTML){box.innerHTML='';return}
+  box.innerHTML='<div class="row" style="margin-top:10px"><label>Reason<select class="cr">'+Object.keys(reasons).map(function(k){return '<option value="'+k+'">'+esc(reasons[k])+'</option>'}).join('')+'</select></label><label>Note (needed for "not needed", "declined", "duplicate")<input class="cn" maxlength="300"></label><div class="fix"><button class="btn sm danger cc">Close</button></div></div><div class="err ce"></div>';
+  box.querySelector('.cc').onclick=function(){api('/api/monitor/'+encodeURIComponent(b.dataset.fclose)+'/close',{reason:box.querySelector('.cr').value,note:box.querySelector('.cn').value}).then(function(){show('today')}).catch(function(e){box.querySelector('.ce').textContent=e.error==='note_required'?'Please add a short note for this reason.':'Could not close: '+(e.error||'error')})}}});
+ document.querySelectorAll('[data-open]').forEach(function(a){a.onclick=function(e){e.preventDefault();show('patient',a.dataset.open)}});
+}
 function vToday(){
- Promise.all([refreshCounts(),api('/api/alerts'),api('/api/patients')]).then(function(r){
-  var s=r[0],al=r[1].filter(function(a){return !a.ackAt}),pts=r[2];
-  var risky=pts.filter(function(p){return p.overdue||p.openAlerts||p.needsReply}).sort(function(a,b){return b.openAlerts-a.openAlerts||b.overdue-a.overdue});
-  main('<h2>Today</h2><p class="sub">What needs a person, right now.</p><div id="capb"></div>'+(s.setup?'<div class="card" style="border-color:var(--amb)"><b>Before real use:</b> the clinic phone and hours are not set. Until a doctor sets them in Settings, patients are told to use the number on their appointment card.</div>':(s.demoContact?'<div class="card"><b>Demo contact details in use.</b> Patients are shown a fictional phone number and hours. A doctor replaces them in Settings before real use.</div>':''))+(!s.ai?'<div class="card"><b>AI second check is off.</b> Messages are screened by the fixed rules only, which miss some urgent messages. To turn the check on, start the server with PROVIDER_BASE_URL, PROVIDER_KEY and PROVIDER_MODEL set (see app/README.md), then confirm it in Settings.</div>':'')+'<div class="card"><b>Showing this to someone?</b> The <a href="/live" target="periloop-live">Live view</a> puts the patient chat, the screening steps and the staff panel side by side.</div>'+'<div class="grid"><div class="stat '+(s.openAlerts?'red':'')+'"><b>'+s.openAlerts+'</b><span>Open alerts</span></div><div class="stat '+(s.needsReply?'amb':'')+'"><b>'+s.needsReply+'</b><span>Messages waiting</span></div><div class="stat '+(s.overdue?'amb':'')+'"><b>'+s.overdue+'</b><span>Overdue tasks</span></div><div class="stat"><b>'+s.patients+'</b><span>Patients</span></div></div><div style="height:14px"></div>'
-  +'<div class="card"><h3 style="margin-top:0">Alerts to acknowledge</h3>'+(al.length?'<table>'+al.map(function(a){return '<tr><td>'+clsChip(a.cls)+'</td><td><b>'+esc(a.name)+'</b> · '+esc(a.rn)+'<br><span class="mut">"'+esc(a.text)+'"</span>'+(a.count>1?' <span class="chip">×'+a.count+'</span>':'')+'<br><span class="mut" style="font-size:12px">'+fmt(a.at)+' · '+esc(a.reason||'')+'</span></td><td style="text-align:right"><button class="btn sm" data-ack="'+a.id+'">Acknowledge</button> <button class="btn sm ghost" data-open="'+a.pid+'">Open</button></td></tr>'}).join('')+'</table>':'<span class="mut">None. Quiet is not proof of safety: check the Inbox and overdue tasks.</span>')+'</div>'
-  +'<div class="card"><h3 style="margin-top:0">Patients needing attention</h3>'+(risky.length?ptTable(risky):'<span class="mut">Nobody overdue, no waiting messages.</span>')+'</div>');
-  wireAck();wireRows();
+ Promise.all([refreshCounts(),api('/api/alerts'),api('/api/monitor')]).then(function(r){
+  var s=r[0],al=r[1].filter(function(a){return !a.ackAt}),mon=r[2],all=mon.flags,mine=all.filter(function(f){return f.mine}),shown=mineOnly?mine:all,others=all.length-mine.length;
+  var notes=[];if(s.setup)notes.push('The clinic phone and hours are not set (Settings).');else if(s.demoContact)notes.push('Demo contact details are in use; replace them in Settings before real use.');if(!s.encrypted)notes.push('Stored data is not encrypted on disk. Set PERILOOP_KEY on the server before any real patient data (docs/DEPLOY.md).');if(!s.https)notes.push('This connection is not marked as HTTPS. Use a host or proxy that provides HTTPS before real use.');if(!s.ai)notes.push('The AI second check is off, so messages are screened by fixed rules only (see app/README.md to turn it on).');
+  var unread=mon.notifications.filter(function(n){return !n.read&&n.level>=1}),fresh={};mon.notifications.forEach(function(n){if(!n.read&&!n.level)fresh[n.flagId]=1});
+  main('<div class="row" style="align-items:center"><div><h2>My work</h2><p class="sub" style="margin:0">'+esc(ME.name)+' · '+(ME.role==='doctor'?'doctor':'nurse')+'. Highest priority first. Every item has an owner and stays here until it is closed with a reason.</p></div><div class="fix">'+(others||!mineOnly?'<button class="btn ghost sm" id="mo">'+(mineOnly?'Show everyone\'s ('+others+' more)':'Show only mine')+'</button>':'')+'</div></div><div id="capb"></div><div style="height:12px"></div>'
+  +(unread.length?'<div class="card" style="border-color:var(--amb)"><b>'+unread.length+' escalation'+(unread.length>1?'s':'')+' sent to you</b> <button class="btn ghost sm" id="nr">Mark read</button>'+unread.slice(0,5).map(function(n){return '<div style="margin-top:6px">'+(n.level?'<span class="chip red">Escalated</span> ':'')+esc(n.text)+' <span class="mut">· '+fmt(n.at)+' · to '+esc(n.toLabel)+'</span></div>'}).join('')+'</div>':'')
+  +(al.length?'<div class="card" style="border-left:5px solid var(--red)"><h3 style="margin-top:0">Alerts to acknowledge now</h3><table>'+al.map(function(a){return '<tr><td>'+clsChip(a.cls)+'</td><td><b>'+esc(a.name)+'</b> · '+esc(a.rn)+'<br><span class="mut">"'+esc(a.text)+'"</span>'+(a.count>1?' <span class="chip">×'+a.count+'</span>':'')+'<br><span class="mut" style="font-size:12px">'+fmt(a.at)+' · '+esc(a.reason||'')+'</span></td><td style="text-align:right"><button class="btn sm" data-ack="'+a.id+'">Acknowledge</button> <button class="btn sm ghost" data-open="'+a.pid+'">Open</button></td></tr>'}).join('')+'</table></div>':'')
+  +'<h3 style="margin:6px 0 8px">Needs action ('+shown.length+')'+(Object.keys(fresh).length?' <button class="btn ghost sm" id="nr2">Mark '+Object.keys(fresh).length+' new as read</button>':'')+'</h3>'+(shown.length?shown.map(function(f){return flagCard(f,fresh[f.id])}).join(''):'<div class="card mut">Nothing is overdue, stuck or getting worse for '+(mineOnly?'you':'anyone')+' right now. Quiet is not proof of safety: check the Inbox.</div>')
+  +'<div class="grid" style="margin:14px 0"><div class="stat '+(s.flagsRed?'red':'')+'"><b>'+s.flagsRed+'</b><span>Urgent flags</span></div><div class="stat '+(s.needsReply?'amb':'')+'"><b>'+s.needsReply+'</b><span>Messages waiting</span></div><div class="stat"><b>'+s.patients+'</b><span>Patients</span></div></div>'
+  +'<details class="card"><summary><b>Recently closed ('+mon.closed.length+')</b> <span class="mut">who closed it, and why</span></summary>'+(mon.closed.length?'<table>'+mon.closed.map(function(c){return '<tr><td><b>'+esc(c.name||'')+'</b> · '+esc(c.rn||'')+'</td><td>'+esc(c.reason)+(c.note?'<br><span class="mut">'+esc(c.note)+'</span>':'')+'</td><td class="mut">'+esc(c.closedBy)+'<br>'+fmt(c.closedAt)+'</td></tr>'}).join('')+'</table>':'<p class="mut">Nothing closed yet.</p>')+'</details>'
+  +(notes.length?'<details class="card"><summary><b>Setup notes ('+notes.length+')</b></summary>'+notes.map(function(n){return '<p class="mut">'+esc(n)+'</p>'}).join('')+'</details>':''));
+  if($('#mo'))$('#mo').onclick=function(){mineOnly=!mineOnly;vToday()};[$('#nr'),$('#nr2')].forEach(function(x){if(x)x.onclick=function(){api('/api/monitor/notifications/read',{}).then(function(){vToday()})}});
+  wireAck();wireFlags(mon.reasons);
   api('/api/calendar?from='+dkey(new Date())+'&to='+dkey(new Date(Date.now()+60*864e5))).then(function(c){if(c.over.length&&$('#capb'))$('#capb').innerHTML='<div class="card" style="border-color:var(--red);background:var(--redbg)"><b style="color:var(--red)">Theatre list over the limit ('+c.max+' cases/day):</b> '+c.over.map(function(o){return esc(o.date)+' has '+o.count+' cases'}).join(' · ')+' <a href="#" id="gcal">Open calendar</a></div>';if($('#gcal'))$('#gcal').onclick=function(e){e.preventDefault();show('calendar')}});
  }).catch(function(){});
 }

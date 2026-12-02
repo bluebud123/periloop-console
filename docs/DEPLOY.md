@@ -11,6 +11,8 @@ These steps are generic and have not been tried on a particular host from the bu
 | Start command | `node app/server.js` |
 | `PORT` | The port to listen on (default 8080). Most hosts set this for you |
 | `PERILOOP_DATA` | A folder the server can write to. All data is one file, `db.json`, in it. If the host wipes its disk on restart, the demo simply reloads its 30 fictional patients |
+| `PERILOOP_KEY` | v9. A passphrase of 16 or more characters. The data file is then AES-256-GCM encrypted at rest. Keep it in the host secret store: without it the data cannot be opened |
+| `PERILOOP_TLS_CERT`, `PERILOOP_TLS_KEY` | v9, optional. PEM file paths: the server then serves HTTPS itself. Not needed on a host that already provides HTTPS (Railway, Render) |
 | `PROVIDER_BASE_URL`, `PROVIDER_KEY`, `PROVIDER_MODEL` | Optional. Turns on the AI second check and chat replies. Without them the Console runs on rules only and says so on the Today screen |
 
 ## Steps
